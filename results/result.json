@@ -1,0 +1,17 @@
+{
+ "name": "unsb_vqvae",
+ "group": "UNSUP_B",
+ "stage": "S-train",
+ "verdict": "pass",
+ "reason": "converged, below the mean-image reference",
+ "metric": "test reconstruction MSE",
+ "value": 0.0048,
+ "chance": 0.4027,
+ "first10_loss": 24.88529,
+ "last10_loss": 0.01555,
+ "gpu_h": 0.004,
+ "gpu": "0",
+ "seed": 777,
+ "date": "2026-12-26 07:04",
+ "notes": "VQ-VAE (van den Oord et al. 2017): conv encoder to 16 x 16 x 64, codebook 128, commitment 0.25, straight-through estimator, conv decoder; 4000 steps; seed 777"
+}
