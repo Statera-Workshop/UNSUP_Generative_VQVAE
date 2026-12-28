@@ -36,6 +36,14 @@ NOTES = {
     "scan": "SCAN (Van Gansbeke et al. 2020) clustering step: 20 nearest neighbours mined on frozen ImageNet "
             "ResNet-18 features (Workshop substitute for the SimCLR pretext), MLP head trained with the SCAN loss "
             "(neighbour consistency - 5 x entropy); no self-labelling step",
+    "dec_da": "DEC-DA (Guo et al. 2018): DEC with data augmentation - autoencoder pretrained on augmented crops, "
+              "clustering KL loss on augmented views with targets from the clean crops. Workshop: the convolutional "
+              "autoencoder of DCEC (paper: MLP and conv variants)",
+    "spectralnet": "SpectralNet (Shaham et al. 2018) on frozen ImageNet ResNet-18 features: MLP with an orthonormalisation "
+                   "(Cholesky) output layer, loss sum_ij W_ij ||y_i - y_j||^2 with a Gaussian kNN affinity (k 10) per "
+                   "batch of 512; k-means on the 36-d outputs. Workshop: no Siamese affinity network",
+    "glow": "Glow (Kingma & Dhariwal 2018) on flattened 16 x 16 crops: 6 steps of actnorm (data init) + invertible "
+            "linear map (orthogonal init, log|det| by slogdet) + affine coupling",
     "nice": "NICE (Dinh et al. 2014): 4 additive coupling layers (MLP 512 x 2, alternating halves) + diagonal "
             "scaling, logistic prior replaced by a standard Gaussian",
     "realnvp": "RealNVP (Dinh et al. 2017) on flattened pixels: 6 affine coupling layers (alternating checkerboard "
@@ -50,12 +58,23 @@ NOTES = {
     "cutpaste": "CutPaste (Li et al. 2021): CNN classifies normal vs CutPaste-augmented crops (patch 10-25 %% of "
                 "the area pasted elsewhere), then a Gaussian density on the normal train features; score = "
                 "Mahalanobis distance",
+    "f_anogan": "f-AnoGAN (Schlegl et al. 2019): WGAN-GP (DCGAN 64 px, lambda 10, 5 critic steps) on normal crops, then "
+                "an izi_f encoder (||x - G(E(x))||^2 + 1.0 x critic-feature residual); score = the same. Logged loss = "
+                "encoder loss (GAN losses logged separately)",
+    "skip_ganomaly": "Skip-GANomaly (Akcay et al. 2019): U-Net generator with skip connections, discriminator; loss 1 adv + "
+                     "40 L1 reconstruction + 1 latent (discriminator features); score 0.9 recon + 0.1 latent",
+    "riad": "RIAD (Zavrtanik et al. 2021): reconstruction by inpainting - random disjoint masks of grid size 2/4/8/16, "
+            "U-Net inpaints, L2 loss; score = mean error of the image assembled from all masks (Workshop: L2 only, no "
+            "MSGMS term)",
+    "differnet": "DifferNet (Rudolph et al. 2021): normalizing flow (8 affine couplings) on concatenated pooled ImageNet "
+                 "ResNet-18 layer 1-3 features (448-d) of normal crops with flips / rotations; score = mean NLL over 4 "
+                 "transforms",
     "spade": "SPADE (Cohen & Hoshen 2020) image level: kNN (k 50) distance on frozen ImageNet ResNet-18 layer-3 "
              "pooled features of the normal train crops; no training",
 }
-CLU = ("dcec", "iic", "scan")
-FLOW = ("nice", "realnvp", "maf")
-ANOM = ("ganomaly", "cutpaste", "spade")
+CLU = ("dcec", "iic", "scan", "dec_da", "spectralnet")
+FLOW = ("nice", "realnvp", "maf", "glow")
+ANOM = ("ganomaly", "cutpaste", "spade", "f_anogan", "skip_ganomaly", "riad", "differnet")
 
 
 # ------------------------------------------------------------------ flows (x: N x D)
@@ -103,6 +122,13 @@ class Flow(nn.Module):
         super().__init__()
         if kind == "maf":
             self.layers = nn.ModuleList([MADE(d, reverse=i % 2 == 1) for i in range(5)])
+        elif kind == "glow":
+            idx = torch.arange(d)
+            lay = []
+            for i in range(6):
+                mk = (idx < d // 2).float() if i % 2 == 0 else (idx >= d // 2).float()
+                lay += [ActNorm(d), InvLinear(d), Coupling(mk, d, True)]
+            self.layers = nn.ModuleList(lay)
         else:
             n = 4 if kind == "nice" else 6
             idx = torch.arange(d)
@@ -129,6 +155,30 @@ class Flow(nn.Module):
             ld = ld + self.logs.sum()
         logp = -0.5 * (z ** 2).sum(1) - 0.5 * z.shape[1] * math.log(2 * math.pi)
         return -(logp + ld) / x.shape[1]                      # nats / dim
+
+
+class ActNorm(nn.Module):
+    def __init__(self, d):
+        super().__init__()
+        self.b, self.logs = nn.Parameter(torch.zeros(d)), nn.Parameter(torch.zeros(d))
+        self.init = False
+
+    def forward(self, x):
+        if not self.init:
+            with torch.no_grad():
+                self.b.data = -x.mean(0)
+                self.logs.data = -x.std(0).clamp_min(1e-3).log()
+            self.init = True
+        return (x + self.b) * self.logs.exp(), self.logs.sum().expand(len(x))
+
+
+class InvLinear(nn.Module):
+    def __init__(self, d):
+        super().__init__()
+        self.W = nn.Parameter(torch.linalg.qr(torch.randn(d, d, generator=torch.Generator().manual_seed(3)))[0])
+
+    def forward(self, x):
+        return x @ self.W.T, torch.linalg.slogdet(self.W)[1].expand(len(x))
 
 
 class MaskedConv(nn.Conv2d):
@@ -223,6 +273,195 @@ def main():
                 ic = torch.linalg.inv(cov)
                 dd = fte - mu
                 sc = (dd @ ic * dd).sum(1)
+        elif m == "differnet":
+            bb = backbone(dev)
+
+            def fz(x):
+                out = []
+                for i in range(0, len(x), 256):
+                    h1, h2, h3 = bb(x[i:i + 256])
+                    out.append(torch.cat([F.adaptive_avg_pool2d(h, 1).flatten(1) for h in (h1, h2, h3)], 1))
+                return torch.cat(out)
+            tfs = [lambda x: x, lambda x: x.flip(-1), lambda x: torch.rot90(x, 1, (2, 3)), lambda x: x.flip(-2)]
+            with torch.no_grad():
+                ftr = torch.cat([fz(t(xn)) for t in tfs])
+                fte = [fz(t(xte)) for t in tfs]
+            mu_, sd_ = ftr.mean(0), ftr.std(0).clamp_min(1e-6)
+            d = ftr.shape[1]
+            idx = torch.arange(d)
+            flow = nn.ModuleList([Coupling(((idx < d // 2) if k % 2 == 0 else (idx >= d // 2)).float(), d, True)
+                                  for k in range(8)]).to(dev)
+            opt = torch.optim.Adam(flow.parameters(), 2e-4, weight_decay=1e-5)
+
+            def nll(v):
+                z_, ld = (v - mu_) / sd_, 0
+                for c in flow:
+                    z_, l_ = c(z_)
+                    ld = ld + l_
+                return (0.5 * (z_ ** 2).sum(1) - ld) / d
+            for step in range(a.steps):
+                loss = nll(ftr[bidx(len(ftr), 256)]).mean()
+                opt.zero_grad()
+                loss.backward()
+                opt.step()
+                logl(step, loss)
+                if run.out_of_time():
+                    break
+            with torch.no_grad():
+                sc = torch.stack([nll(f) for f in fte]).mean(0)
+        elif m == "riad":
+            def unet():
+                class U(nn.Module):
+                    def __init__(self):
+                        super().__init__()
+                        c = lambda i, o: nn.Sequential(nn.Conv2d(i, o, 3, padding=1), nn.BatchNorm2d(o),  # noqa: E731
+                                                       nn.ReLU(), nn.Conv2d(o, o, 3, padding=1), nn.BatchNorm2d(o),
+                                                       nn.ReLU())
+                        self.e1, self.e2, self.e3 = c(1, 32), c(32, 64), c(64, 128)
+                        self.d2, self.d1 = c(128 + 64, 64), c(64 + 32, 32)
+                        self.out = nn.Conv2d(32, 1, 1)
+
+                    def forward(self, x):
+                        e1 = self.e1(x)
+                        e2 = self.e2(F.max_pool2d(e1, 2))
+                        e3 = self.e3(F.max_pool2d(e2, 2))
+                        d2 = self.d2(torch.cat([F.interpolate(e3, scale_factor=2), e2], 1))
+                        d1 = self.d1(torch.cat([F.interpolate(d2, scale_factor=2), e1], 1))
+                        return torch.tanh(self.out(d1))
+                return U().to(dev)
+            net = unet()
+            opt = torch.optim.Adam(net.parameters(), 1e-4)
+
+            def masks(n, k):
+                cells = torch.randint(0, 3, (n, 1, 64 // k, 64 // k), device=dev)
+                cells = F.interpolate(cells.float(), scale_factor=k, mode="nearest")
+                return [(cells == j).float() for j in range(3)]
+            for step in range(a.steps):
+                x = xn[bidx(len(xn), 64)]
+                k = [2, 4, 8, 16][step % 4]
+                mk = masks(len(x), k)[0]
+                loss = F.mse_loss(net(x * (1 - mk)) * mk, x * mk) * 3
+                opt.zero_grad()
+                loss.backward()
+                opt.step()
+                logl(step, loss)
+                if run.out_of_time():
+                    break
+            net.eval()
+            with torch.no_grad():
+                errs = []
+                for i in range(0, len(xte), 256):
+                    x = xte[i:i + 256]
+                    e = torch.zeros(len(x), device=dev)
+                    for k in (2, 4, 8, 16):
+                        rec = torch.zeros_like(x)
+                        for mk in masks(len(x), k):
+                            rec = rec + net(x * (1 - mk)) * mk
+                        e = e + ((rec - x) ** 2).flatten(1).mean(1)
+                    errs.append(e / 4)
+                sc = torch.cat(errs)
+        elif m in ("f_anogan", "skip_ganomaly"):
+            nz = 100
+            conv_d = lambda: nn.Sequential(nn.Conv2d(1, 32, 4, 2, 1), nn.LeakyReLU(0.2),  # noqa: E731
+                                           nn.Conv2d(32, 64, 4, 2, 1), nn.LeakyReLU(0.2),
+                                           nn.Conv2d(64, 128, 4, 2, 1), nn.LeakyReLU(0.2)).to(dev)
+            dfeat, dhead = conv_d(), nn.Conv2d(128, 1, 8).to(dev)
+            od = torch.optim.Adam(list(dfeat.parameters()) + list(dhead.parameters()),
+                                  1e-4 if m == "f_anogan" else 2e-4, betas=(0.5, 0.9 if m == "f_anogan" else 0.999))
+            if m == "f_anogan":
+                G = nn.Sequential(nn.ConvTranspose2d(nz, 128, 8), nn.BatchNorm2d(128), nn.ReLU(),
+                                  nn.ConvTranspose2d(128, 64, 4, 2, 1), nn.BatchNorm2d(64), nn.ReLU(),
+                                  nn.ConvTranspose2d(64, 32, 4, 2, 1), nn.BatchNorm2d(32), nn.ReLU(),
+                                  nn.ConvTranspose2d(32, 1, 4, 2, 1), nn.Tanh()).to(dev)
+                og = torch.optim.Adam(G.parameters(), 1e-4, betas=(0.5, 0.9))
+                gan_steps = a.steps // 2
+                for k in range(gan_steps):
+                    for _ in range(5):
+                        x = xn[bidx(len(xn), 64)]
+                        fake = G(torch.randn(len(x), nz, 1, 1, device=dev)).detach()
+                        eps = torch.rand(len(x), 1, 1, 1, device=dev)
+                        xi = (eps * x + (1 - eps) * fake).requires_grad_(True)
+                        gr = torch.autograd.grad(dhead(dfeat(xi)).sum(), xi, create_graph=True)[0]
+                        gp = ((gr.flatten(1).norm(dim=1) - 1) ** 2).mean()
+                        dl = dhead(dfeat(fake)).mean() - dhead(dfeat(x)).mean() + 10 * gp
+                        od.zero_grad()
+                        dl.backward()
+                        od.step()
+                    gl = -dhead(dfeat(G(torch.randn(64, nz, 1, 1, device=dev)))).mean()
+                    og.zero_grad()
+                    gl.backward()
+                    og.step()
+                    if k % 25 == 0:
+                        run.log(k, critic=dl.item(), gen=gl.item())
+                    if run.out_of_time():
+                        break
+                G.eval()
+                dfeat.eval()
+                E = nn.Sequential(nn.Conv2d(1, 32, 4, 2, 1), nn.LeakyReLU(0.2), nn.Conv2d(32, 64, 4, 2, 1),
+                                  nn.BatchNorm2d(64), nn.LeakyReLU(0.2), nn.Conv2d(64, 128, 4, 2, 1),
+                                  nn.BatchNorm2d(128), nn.LeakyReLU(0.2), nn.Conv2d(128, nz, 8), nn.Tanh()).to(dev)
+                oe = torch.optim.Adam(E.parameters(), 1e-4)
+                for p_ in list(G.parameters()) + list(dfeat.parameters()):
+                    p_.requires_grad_(False)
+
+                def izif(x):
+                    xr = G(E(x))
+                    return ((xr - x) ** 2).flatten(1).mean(1) + ((dfeat(xr) - dfeat(x)) ** 2).flatten(1).mean(1)
+                for k in range(a.steps - gan_steps):
+                    loss = izif(xn[bidx(len(xn), 64)]).mean()
+                    oe.zero_grad()
+                    loss.backward()
+                    oe.step()
+                    logl(gan_steps + k, loss)
+                    if run.out_of_time():
+                        break
+                E.eval()
+                with torch.no_grad():
+                    sc = torch.cat([izif(xte[i:i + 256]) for i in range(0, len(xte), 256)])
+            else:                                                          # skip_ganomaly
+                class UG(nn.Module):
+                    def __init__(self):
+                        super().__init__()
+                        self.e1 = nn.Sequential(nn.Conv2d(1, 32, 4, 2, 1), nn.LeakyReLU(0.2))
+                        self.e2 = nn.Sequential(nn.Conv2d(32, 64, 4, 2, 1), nn.BatchNorm2d(64), nn.LeakyReLU(0.2))
+                        self.e3 = nn.Sequential(nn.Conv2d(64, 128, 4, 2, 1), nn.BatchNorm2d(128), nn.LeakyReLU(0.2))
+                        self.d3 = nn.Sequential(nn.ConvTranspose2d(128, 64, 4, 2, 1), nn.BatchNorm2d(64), nn.ReLU())
+                        self.d2 = nn.Sequential(nn.ConvTranspose2d(128, 32, 4, 2, 1), nn.BatchNorm2d(32), nn.ReLU())
+                        self.d1 = nn.Sequential(nn.ConvTranspose2d(64, 1, 4, 2, 1), nn.Tanh())
+
+                    def forward(self, x):
+                        e1 = self.e1(x)
+                        e2 = self.e2(e1)
+                        e3 = self.e3(e2)
+                        d3 = self.d3(e3)
+                        d2 = self.d2(torch.cat([d3, e2], 1))
+                        return self.d1(torch.cat([d2, e1], 1))
+                G = UG().to(dev)
+                og = torch.optim.Adam(G.parameters(), 2e-4, betas=(0.5, 0.999))
+                for step in range(a.steps):
+                    x = xn[bidx(len(xn), 64)]
+                    xr = G(x)
+                    fr, fx = dfeat(xr), dfeat(x)
+                    ladv = F.mse_loss(fr.mean(0), fx.mean(0).detach())
+                    gl = ladv + 40 * F.l1_loss(xr, x) + F.mse_loss(fr, fx.detach())
+                    og.zero_grad()
+                    gl.backward()
+                    og.step()
+                    dr, df = dhead(dfeat(x)).flatten(), dhead(dfeat(xr.detach())).flatten()
+                    dl = F.binary_cross_entropy_with_logits(dr, torch.ones_like(dr)) + \
+                        F.binary_cross_entropy_with_logits(df, torch.zeros_like(df))
+                    od.zero_grad()
+                    dl.backward()
+                    od.step()
+                    logl(step, gl, disc=dl.item())
+                    if run.out_of_time():
+                        break
+                G.eval()
+                dfeat.eval()
+                with torch.no_grad():
+                    sc = torch.cat([0.9 * ((G(x) - x).abs()).flatten(1).mean(1) +
+                                    0.1 * ((dfeat(G(x)) - dfeat(x)) ** 2).flatten(1).mean(1)
+                                    for x in xte.split(256)])
         else:                                                              # ganomaly
             nz = 100
             enc = lambda: nn.Sequential(nn.Conv2d(1, 32, 4, 2, 1), nn.LeakyReLU(0.2),  # noqa: E731
@@ -328,7 +567,46 @@ def main():
             net.eval()
             with torch.no_grad():
                 pred = torch.cat([net(xte[i:i + 512])[0].argmax(1) for i in range(0, len(xte), 512)]).cpu().numpy()
-        else:                                                              # dcec
+        elif m == "spectralnet":
+            z = np.load(DATA / "crop36_r18.npz")
+            ftr = torch.from_numpy(z["f_train"]).float().to(dev)
+            fte = torch.from_numpy(z["f_test"]).float().to(dev)
+            mu_, sd_ = ftr.mean(0), ftr.std(0).clamp_min(1e-6)
+            ftr, fte = (ftr - mu_) / sd_, (fte - mu_) / sd_
+            yt = z["y_test"]
+            body = nn.Sequential(nn.Linear(ftr.shape[1], 512), nn.ReLU(), nn.Linear(512, 512), nn.ReLU(),
+                                 nn.Linear(512, 36)).to(dev)
+            opt = torch.optim.Adam(body.parameters(), 1e-4)
+
+            def ortho(yb):
+                L = torch.linalg.cholesky(yb.T @ yb / len(yb) + 1e-4 * torch.eye(yb.shape[1], device=dev))
+                return torch.linalg.inv(L).T
+            R = None
+            for step in range(a.steps):
+                fb = ftr[bidx(len(ftr), 512)]
+                with torch.no_grad():
+                    d = torch.cdist(fb, fb) ** 2
+                    kth = d.topk(11, largest=False).values[:, -1:]
+                    W_ = torch.exp(-d / kth.median().clamp_min(1e-6))
+                    W_ = W_ * (d <= kth).float()
+                    W_ = 0.5 * (W_ + W_.T)
+                    R = ortho(body(fb))
+                yb = body(fb) @ R
+                loss = (W_ * torch.cdist(yb, yb) ** 2).sum() / len(fb) ** 2
+                opt.zero_grad()
+                loss.backward()
+                opt.step()
+                logl(step, loss)
+                if run.out_of_time():
+                    break
+            from sklearn.cluster import KMeans
+            with torch.no_grad():
+                ytr_ = torch.cat([body(ftr[i:i + 2048]) for i in range(0, len(ftr), 2048)]) @ R
+                yte_ = body(fte) @ R
+            km = KMeans(36, n_init=10, random_state=s).fit(ytr_.cpu().numpy())
+            pred = km.predict(yte_.cpu().numpy())
+        else:                                                              # dcec, dec_da
+            aug = (lambda t: weak_img(t)) if m == "dec_da" else (lambda t: t)    # noqa: E731
             enc = nn.Sequential(nn.Conv2d(1, 32, 5, 2, 2), nn.ReLU(), nn.Conv2d(32, 64, 5, 2, 2), nn.ReLU(),
                                 nn.Conv2d(64, 128, 3, 2, 1), nn.ReLU(), nn.Flatten(), nn.Linear(128 * 8 * 8, 10)).to(dev)
             dec = nn.Sequential(nn.Linear(10, 128 * 8 * 8), nn.ReLU(), nn.Unflatten(1, (128, 8, 8)),
@@ -336,7 +614,7 @@ def main():
                                 nn.ReLU(), nn.ConvTranspose2d(32, 1, 4, 2, 1), nn.Tanh()).to(dev)
             opt = torch.optim.Adam(list(enc.parameters()) + list(dec.parameters()), 1e-3)
             for step in range(a.pre_steps):
-                x = xtr[bidx(len(xtr), 256)]
+                x = aug(xtr[bidx(len(xtr), 256)])
                 loss = F.mse_loss(dec(enc(x)), x)
                 opt.zero_grad()
                 loss.backward()
@@ -360,8 +638,9 @@ def main():
                         w = q ** 2 / q.sum(0)
                         P = w / w.sum(1, keepdim=True)
                 i = bidx(len(xtr), 256)
-                z = enc(xtr[i])
-                loss = F.mse_loss(dec(z), xtr[i]) + 0.1 * F.kl_div(q_of(z).log(), P[i], reduction="batchmean")
+                xa = aug(xtr[i])
+                z = enc(xa)
+                loss = F.mse_loss(dec(z), xa) + 0.1 * F.kl_div(q_of(z).log(), P[i], reduction="batchmean")
                 opt.zero_grad()
                 loss.backward()
                 opt.step()
