@@ -590,8 +590,9 @@ def main():
                     W_ = torch.exp(-d / kth.median().clamp_min(1e-6))
                     W_ = W_ * (d <= kth).float()
                     W_ = 0.5 * (W_ + W_.T)
-                    R = ortho(body(fb))
-                yb = body(fb) @ R
+                yr = body(fb)
+                R = ortho(yr)                                   # differentiable orthonormalisation (fix 12-28)
+                yb = yr @ R
                 loss = (W_ * torch.cdist(yb, yb) ** 2).sum() / len(fb) ** 2
                 opt.zero_grad()
                 loss.backward()
@@ -601,6 +602,7 @@ def main():
                     break
             from sklearn.cluster import KMeans
             with torch.no_grad():
+                R = ortho(body(ftr[torch.from_numpy(rng.choice(len(ftr), 4096)).to(dev)]))
                 ytr_ = torch.cat([body(ftr[i:i + 2048]) for i in range(0, len(ftr), 2048)]) @ R
                 yte_ = body(fte) @ R
             km = KMeans(36, n_init=10, random_state=s).fit(ytr_.cpu().numpy())
