@@ -579,7 +579,9 @@ def main():
             opt = torch.optim.Adam(body.parameters(), 1e-4)
 
             def ortho(yb):
-                L = torch.linalg.cholesky(yb.T @ yb / len(yb) + 1e-4 * torch.eye(yb.shape[1], device=dev))
+                C = yb.T @ yb / len(yb)                         # fix2 (12-29): eps relative to the scale,
+                eps = 1e-4 * C.diagonal().mean().detach()        # a fixed 1e-4 let the net shrink its output to 0
+                L = torch.linalg.cholesky(C + eps * torch.eye(yb.shape[1], device=dev))
                 return torch.linalg.inv(L).T
             R = None
             for step in range(a.steps):
